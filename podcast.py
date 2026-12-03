@@ -42,6 +42,32 @@ MAX_FILE_SIZE = 95 * 1024 * 1024       # GitHub は 100MB を超えるファイ�
 HISTORY_RESET_SIZE = 1500 * 1024 * 1024  # 音声リポジトリの履歴がこれを超えたら作り直す
 
 
+# YouTubeにボット確認を求められたら作るファイル。全番組共通で、ある間はどの番組もYouTubeに取りにいかない（自動では消えない）
+STOP_FLAG = os.path.expanduser("~/.youtube-podcast-stopped")
+STOP_MESSAGE = "YouTubeにボット確認を求められたため、全番組の自動取得を止めました"
+TOO_LARGE_PATH = os.path.join(WORK_DIR, "too_large.json")  # 大きすぎて公開できない動画ID（再取得しない）
+
+
+class BotCheck(Exception):
+    pass
+
+
+def detect_bot_check(stderr):
+    if "not a bot" in stderr or "bot ではない" in stderr or "HTTP Error 429" in stderr:
+        with open(STOP_FLAG, "w", encoding="utf-8") as f:
+            f.write("{} {}\n".format(datetime.now().strftime("%Y-%m-%d %H:%M"), SHOW_TITLE))
+        subprocess.run(["osascript", "-e", 'display notification "{}" with title "ポッドキャスト"'.format(STOP_MESSAGE)],
+                       capture_output=True)
+        raise BotCheck(STOP_MESSAGE)
+
+
+def load_too_large():
+    if os.path.exists(TOO_LARGE_PATH):
+        with open(TOO_LARGE_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    return []
+
+
 def load_db():
     if os.path.exists(DB_PATH):
         with open(DB_PATH, encoding="utf-8") as f:
@@ -59,10 +85,13 @@ def gh(*args, check=True):
 
 
 def list_channel(limit):
-    out = subprocess.run(
+    r = subprocess.run(
         YTDLP_BASE + ["--flat-playlist", "--playlist-end", str(limit),
                       "--print", "%(id)s\t%(title)s", CHANNEL_URL],
-        capture_output=True, text=True, check=True).stdout
+        capture_output=True, text=True)
+    detect_bot_check(r.stderr)
+    r.check_returncode()
+    out = r.stdout
     return [line.split("\t", 1) for line in out.splitlines() if "\t" in line]
 
 
@@ -83,6 +112,8 @@ def download(vid):
     stem = "ep-" + vid  # 先頭が "-" のIDがあるので接頭辞を付ける
     info_path = os.path.join(WORK_DIR, stem + ".info.json")
     for attempt in range(4):
+        if os.path.exists(STOP_FLAG):  # 他の番組が止められた場合もここでやめる
+            raise BotCheck(STOP_MESSAGE)
         r = subprocess.run(
             YTDLP_BASE + ["-f", "ba[ext=m4a]/ba", "--write-info-json",
                           "-o", os.path.join(WORK_DIR, stem + ".%(ext)s"), "--", vid],
@@ -91,6 +122,7 @@ def download(vid):
                  if f.startswith(stem + ".") and f.endswith((".m4a", ".webm", ".mp4"))]
         if r.returncode == 0 and audio and os.path.exists(info_path):
             break
+        detect_bot_check(r.stderr)
         print("   再試行 ({}/3): {}".format(attempt + 1, (r.stderr.strip().splitlines() or [""])[-1]))
         time.sleep(5)
     else:
@@ -123,6 +155,9 @@ def publish_audio(ep):
     if ep["size"] > MAX_FILE_SIZE:
         print("   100MB近いため公開できません（GitHubの上限）")
         os.remove(path)
+        skipped = load_too_large() + [ep["id"]]
+        with open(TOO_LARGE_PATH, "w", encoding="utf-8") as f:
+            json.dump(skipped, f)
         return False
     os.replace(path, os.path.join(AUDIO_SITE, ep["file"]))  # push は push_audio() でまとめて行う
     return True
@@ -280,6 +315,9 @@ def ensure_cover():
 def cmd_update(args):
     global UPLOAD
     UPLOAD = not args.no_upload
+    if os.path.exists(STOP_FLAG):
+        print("YouTubeのボット確認により停止中。再開するには {} を削除".format(STOP_FLAG))
+        return 0
     subprocess.run([YTDLP, "-U"], capture_output=True)  # YouTube側の仕様変更に追従
     os.makedirs(WORK_DIR, exist_ok=True)
     os.makedirs(DOCS, exist_ok=True)
@@ -287,19 +325,29 @@ def cmd_update(args):
     ensure_cover()
     db = load_db()
     print("チャンネルの新着を確認中…")
-    videos = list_channel(args.limit)
-    new = [(vid, title) for vid, title in videos if vid not in db]
+    try:
+        videos = list_channel(args.limit)
+    except BotCheck as e:
+        print(e)
+        return 1
+    too_large = load_too_large()
+    new = [(vid, title) for vid, title in videos if vid not in db and vid not in too_large]
     print("新着 {} 件（確認した {} 件中）".format(len(new), len(videos)))
     failed = 0
     for vid, title in new:
         print(" ↓", title)
-        ep = download(vid)
+        try:
+            ep = download(vid)
+        except BotCheck as e:
+            print(e)
+            break
         if ep and publish_audio(ep):
             db[vid] = ep
             save_db(db)
         else:
             failed += 1
-            print("   取得失敗。次回の実行で再試行します")
+            if vid not in load_too_large():
+                print("   取得失敗。次回の実行で再試行します")
     if args.keep:
         prune(db, args.keep)
     save_db(db)
